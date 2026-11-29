@@ -1064,6 +1064,12 @@ assert_contains "$repo_root/.github/workflows/update-release-notes.yml" 'environ
 assert_contains "$repo_root/.github/workflows/publish-crate.yml" 'ref: ${{ inputs.source_ref }}'
 assert_contains "$repo_root/.github/workflows/publish-image.yml" 'ref: ${{ inputs.source_ref }}'
 assert_contains "$repo_root/.github/workflows/update-release-notes.yml" 'ref: ${{ inputs.source_ref }}'
+# git-cliff-action has no workdir input and ignores one silently, so the
+# repository path must reach git-cliff through its own arguments.
+assert_active "$repo_root/.github/workflows/update-release-notes.yml" 'args: --latest --strip all --repository release-source'
+if grep -E '^[[:space:]]*workdir:' "$repo_root/.github/workflows/update-release-notes.yml" >/dev/null; then
+    fail "update-release-notes.yml passes git-cliff-action a workdir input it does not have"
+fi
 if grep -R -F 'ref: ${{ inputs.tag }}' "$repo_root/.github/workflows" >/dev/null; then
     fail 'a release source checkout can still be shadowed by a same-named branch'
 fi
