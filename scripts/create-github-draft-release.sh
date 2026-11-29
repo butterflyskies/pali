@@ -25,8 +25,9 @@ if gh release create "$tag_name" --draft "$@" \
     exit 0
 fi
 
-# Another exact-tag run may have won the create race. Reconcile only a
-# canonical 200 response; 404, auth, network, and every ambiguous state remain
+# Another exact-tag run may have won the create race. Reconcile only what
+# github-release-status.sh confirms: a published release, or exactly one draft
+# carrying the tag. Absence, auth, network, and every ambiguous state remain
 # fatal. This keeps push publication alive when manual repair creates first.
 status_output=$(mktemp)
 trap 'rm -f "$status_output"' EXIT HUP INT TERM

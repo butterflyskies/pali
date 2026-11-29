@@ -81,7 +81,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ steps.release-ref.outputs.tag_name }}
-        run: .release-control/scripts/github-release-status.sh "${{ github.repository }}" "$TAG_NAME"
+          RELEASE_SHA: ${{ steps.tag-binding.outputs.release_sha }}
+        run: .release-control/scripts/github-release-status.sh "${{ github.repository }}" "$TAG_NAME" "$RELEASE_SHA"
       - name: Create draft release
         if: steps.release-status.outputs.exists == 'false'
         env:

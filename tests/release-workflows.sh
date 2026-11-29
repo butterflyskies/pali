@@ -577,15 +577,38 @@ mkdir "$fake_bin"
 cat > "$fake_bin/curl" <<'EOF'
 #!/bin/sh
 output=
+url=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --output) output=$2; shift 2 ;;
-        *) shift ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
     esac
 done
 if [ "${FAKE_CURL_EXIT:-0}" -ne 0 ]; then
     exit "$FAKE_CURL_EXIT"
 fi
+# GitHub's release listing (which, unlike the by-tag lookup, includes drafts)
+# answers separately so a by-tag 404 can coexist with a listed draft.
+case "$url" in
+    # Past the status script's 100-page cap: a short page that would end the
+    # search, so a missing cap shows up as a wrong answer instead of a hang.
+    */releases\?*page=101)
+        printf '[]\n' > "$output"
+        printf '200'
+        exit 0
+        ;;
+    */releases\?*page=2)
+        printf '%s\n' "${FAKE_LIST_PAGE2:-[]}" > "$output"
+        printf '%s' "${FAKE_LIST_STATUS:-200}"
+        exit 0
+        ;;
+    */releases\?*)
+        printf '%s\n' "${FAKE_LIST_BODY:-[]}" > "$output"
+        printf '%s' "${FAKE_LIST_STATUS:-200}"
+        exit 0
+        ;;
+esac
 if [ "${FAKE_BODY+x}" = x ]; then
     printf '%s\n' "$FAKE_BODY" > "$output"
 else
@@ -757,6 +780,13 @@ for status in 200 404; do
 done
 assert_output "$tmp_dir/release-200.out" 'exists=true'
 assert_output "$tmp_dir/release-404.out" 'exists=false'
+# Each lookup must answer once. A by-tag 200 that fell through into the draft
+# listing would append a contradicting exists=false, and GitHub Actions keeps
+# the last value for a repeated output key.
+for status in 200 404; do
+    [ "$(grep -c '^exists=' "$tmp_dir/release-$status.out")" -eq 1 ] || \
+        fail "release status for HTTP $status did not answer exactly once"
+done
 (
     cd "$repo_root"
     PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-prerelease.out" \
@@ -770,6 +800,144 @@ if (
 ); then
     fail 'GitHub authorization failure was treated as release absence'
 fi
+
+# The by-tag endpoint never returns drafts, so a rerun before undrafting sees
+# 404. The listing must find that draft, or a second draft would be created.
+release_sha=1111111111111111111111111111111111111111
+other_sha=2222222222222222222222222222222222222222
+draft_branch='[{"id":7,"tag_name":"v0.18.0","draft":true,"target_commitish":"main"},{"id":8,"tag_name":"v0.17.9","draft":true,"target_commitish":"main"}]'
+(
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 FAKE_LIST_BODY="$draft_branch" GH_TOKEN=test \
+        GITHUB_OUTPUT="$tmp_dir/release-draft.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha"
+)
+assert_output "$tmp_dir/release-draft.out" 'exists=true'
+(
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 \
+        FAKE_LIST_BODY="[{\"id\":9,\"tag_name\":\"v0.18.0\",\"draft\":true,\"target_commitish\":\"$release_sha\"}]" \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-draft-sha.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha"
+)
+assert_output "$tmp_dir/release-draft-sha.out" 'exists=true'
+# A full first page must not end the search: the draft may be on page two.
+full_page=$(jq -cn '[range(100) | {id: (1000 + .), tag_name: "v0.0.\(.)", draft: true, target_commitish: "main"}]')
+(
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 FAKE_LIST_BODY="$full_page" \
+        FAKE_LIST_PAGE2='[{"id":7,"tag_name":"v0.18.0","draft":true,"target_commitish":"main"}]' \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-draft-page2.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha"
+)
+assert_output "$tmp_dir/release-draft-page2.out" 'exists=true'
+# Nor may a later page erase an earlier find: a draft on a full page one
+# stays found after the empty page that ends the search, and a second draft
+# on page two is still an ambiguity, not the only match.
+page_with_draft=$(printf '%s\n' "$full_page" | \
+    jq -c '.[:99] + [{id: 7, tag_name: "v0.18.0", draft: true, target_commitish: "main"}]')
+(
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 FAKE_LIST_BODY="$page_with_draft" \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-draft-page1.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha"
+)
+assert_output "$tmp_dir/release-draft-page1.out" 'exists=true'
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 FAKE_LIST_BODY="$page_with_draft" \
+        FAKE_LIST_PAGE2='[{"id":9,"tag_name":"v0.18.0","draft":true,"target_commitish":"main"}]' \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-two-pages.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha" \
+        2> "$tmp_dir/release-two-pages.err"
+); then
+    fail 'drafts for one tag on two pages were treated as one reusable release'
+fi
+assert_contains "$tmp_dir/release-two-pages.err" '7 9'
+# A listing that never ends must stop at the cap rather than report absence.
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 FAKE_LIST_BODY="$full_page" FAKE_LIST_PAGE2="$full_page" \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-list-endless.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha" \
+        2> "$tmp_dir/release-list-endless.err"
+); then
+    fail 'endless draft listing was treated as release absence'
+fi
+assert_contains "$tmp_dir/release-list-endless.err" 'exceeds 100 pages'
+# A published release with the tag cannot appear here (by-tag would have
+# answered 200), and a non-draft or other-tag entry must not count.
+(
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 \
+        FAKE_LIST_BODY='[{"id":8,"tag_name":"v0.17.9","draft":true,"target_commitish":"main"},{"id":6,"tag_name":"v0.18.0","draft":false,"target_commitish":"main"}]' \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-no-draft.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha"
+)
+assert_output "$tmp_dir/release-no-draft.out" 'exists=false'
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 \
+        FAKE_LIST_BODY='[{"id":7,"tag_name":"v0.18.0","draft":true,"target_commitish":"main"},{"id":9,"tag_name":"v0.18.0","draft":true,"target_commitish":"main"}]' \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-two-drafts.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha" 2> "$tmp_dir/release-two-drafts.err"
+); then
+    fail 'two drafts for one tag were treated as one reusable release'
+fi
+assert_contains "$tmp_dir/release-two-drafts.err" '7 9'
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 \
+        FAKE_LIST_BODY="[{\"id\":7,\"tag_name\":\"v0.18.0\",\"draft\":true,\"target_commitish\":\"$other_sha\"}]" \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-draft-wrong-sha.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha" \
+        2> "$tmp_dir/release-draft-wrong-sha.err"
+); then
+    fail 'draft targeting a different commit was reused'
+fi
+assert_contains "$tmp_dir/release-draft-wrong-sha.err" "targets $other_sha, not release commit $release_sha"
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 FAKE_LIST_STATUS=403 GH_TOKEN=test \
+        GITHUB_OUTPUT="$tmp_dir/release-list-403.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha"
+); then
+    fail 'failed draft listing was treated as release absence'
+fi
+# A 200 listing that is not an array (an error object, say) proves nothing.
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 FAKE_LIST_BODY='{}' GH_TOKEN=test \
+        GITHUB_OUTPUT="$tmp_dir/release-list-malformed.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 "$release_sha" \
+        2> "$tmp_dir/release-list-malformed.err"
+); then
+    fail 'malformed draft listing was treated as release absence'
+fi
+assert_contains "$tmp_dir/release-list-malformed.err" 'page 1 is malformed'
+# The release commit is optional, but when given it must be a full sha, and
+# without it a sha-targeted draft cannot be confirmed: both stay fatal.
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 GH_TOKEN=test \
+        GITHUB_OUTPUT="$tmp_dir/release-bad-sha.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 abc1234 \
+        2> "$tmp_dir/release-bad-sha.err"
+); then
+    fail 'malformed release commit was accepted'
+fi
+assert_contains "$tmp_dir/release-bad-sha.err" 'invalid release commit: abc1234'
+if (
+    cd "$repo_root"
+    PATH="$fake_bin:$PATH" FAKE_HTTP_STATUS=404 \
+        FAKE_LIST_BODY="[{\"id\":7,\"tag_name\":\"v0.18.0\",\"draft\":true,\"target_commitish\":\"$release_sha\"}]" \
+        GH_TOKEN=test GITHUB_OUTPUT="$tmp_dir/release-draft-unknown-sha.out" \
+        scripts/github-release-status.sh butterflyskies/pali v0.18.0 \
+        2> "$tmp_dir/release-draft-unknown-sha.err"
+); then
+    fail 'sha-targeted draft was reused without a release commit to compare'
+fi
+assert_contains "$tmp_dir/release-draft-unknown-sha.err" 'not release commit (unknown)'
 
 cat > "$fake_bin/gh" <<'EOF'
 #!/bin/sh
@@ -814,6 +982,10 @@ chmod +x "$fake_bin/gh"
 PATH="$fake_bin:$PATH" FAKE_GH_CREATE_EXIT=0 GH_TOKEN=test \
     "$repo_root/scripts/create-github-draft-release.sh" butterflyskies/pali v0.18.0 false
 PATH="$fake_bin:$PATH" FAKE_GH_CREATE_EXIT=1 FAKE_HTTP_STATUS=200 GH_TOKEN=test \
+    "$repo_root/scripts/create-github-draft-release.sh" butterflyskies/pali v0.18.0 false
+# The winner's release is still a draft, which only the listing shows.
+PATH="$fake_bin:$PATH" FAKE_GH_CREATE_EXIT=1 FAKE_HTTP_STATUS=404 \
+    FAKE_LIST_BODY='[{"id":7,"tag_name":"v0.18.0","draft":true,"target_commitish":"main"}]' GH_TOKEN=test \
     "$repo_root/scripts/create-github-draft-release.sh" butterflyskies/pali v0.18.0 false
 if PATH="$fake_bin:$PATH" FAKE_GH_CREATE_EXIT=1 FAKE_HTTP_STATUS=404 GH_TOKEN=test \
     "$repo_root/scripts/create-github-draft-release.sh" butterflyskies/pali v0.18.0 false; then
@@ -993,6 +1165,8 @@ done
 remote_readback_line=$(grep -n 'scripts/verify-remote-release-tag.sh origin "$TAG_NAME"' "$repo_root/.forgejo/workflows/ci.yml" | cut -d: -f1)
 [ "$boundary_push_line" -lt "$remote_readback_line" ] || fail 'pushed release tag is not read back from Forgejo'
 assert_contains "$repo_root/.github/workflows/release.yml" 'scripts/github-release-status.sh'
+assert_active "$repo_root/.github/workflows/release.yml" 'RELEASE_SHA: ${{ steps.tag-binding.outputs.release_sha }}'
+assert_active "$repo_root/.github/workflows/release.yml" 'run: .release-control/scripts/github-release-status.sh "${{ github.repository }}" "$TAG_NAME" "$RELEASE_SHA"'
 assert_contains "$repo_root/.github/workflows/release.yml" 'scripts/create-github-draft-release.sh'
 assert_contains "$repo_root/.github/workflows/release.yml" 'scripts/verify-release-tag.sh'
 assert_contains "$repo_root/.github/workflows/release.yml" 'scripts/verify-remote-release-tag.sh'

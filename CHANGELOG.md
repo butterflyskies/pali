@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Release reruns reuse the existing draft** instead of creating a second
+  draft for the same tag. GitHub's by-tag release lookup returns only
+  published releases, so `scripts/github-release-status.sh` now falls back to
+  the release listing and reuses the one draft carrying the tag. It fails on
+  several matching drafts, or on a draft whose target is a full commit sha
+  other than the tag-bound release commit; any other target is accepted,
+  because the existing tag, not the target, fixes the release commit.
+
 ## [0.20.0] - 2026-11-27
 
 ### Added
