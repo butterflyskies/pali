@@ -9,6 +9,16 @@
   several matching drafts, or on a draft whose target is a full commit sha
   other than the tag-bound release commit; any other target is accepted,
   because the existing tag, not the target, fixes the release commit.
+- **Release reruns skip rebuilding a target whose assets are attached.**
+  `scripts/release-asset-pair-status.sh` runs before the build in each
+  `publish-binaries` job: when the release already carries that target's
+  archive and `.sha256`, the checksum names the archive and matches its
+  bytes, and the remote tag still resolves to the release commit, the build,
+  package and upload steps are skipped. The Linux tarball is not
+  byte-reproducible (#442), so rebuilding an attached target failed the
+  rerun against its own earlier upload. A missing, half or invalid pair still
+  builds and leaves the decision to `upload-release-asset-pair.sh`; a moved
+  tag or a failed lookup fails the job.
 
 ## [0.20.0] - 2026-11-27
 

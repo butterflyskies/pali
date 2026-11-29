@@ -7,28 +7,14 @@ tag_name=${2:?usage: upload-release-asset-pair.sh REPOSITORY TAG ARCHIVE CHECKSU
 archive=${3:?usage: upload-release-asset-pair.sh REPOSITORY TAG ARCHIVE CHECKSUM}
 checksum=${4:?usage: upload-release-asset-pair.sh REPOSITORY TAG ARCHIVE CHECKSUM}
 
-sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{ print $1 }'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{ print $1 }'
-    else
-        echo "no SHA-256 tool available (need sha256sum or shasum)" >&2
-        return 1
-    fi
-}
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$script_dir/release-asset-pair-lib.sh"
 
-local_checksum_fields=$(awk 'END { if (NR == 1) print NF; else print 0 }' "$checksum")
-local_declared_digest=$(awk 'NR == 1 { print $1 }' "$checksum")
-local_declared_name=$(awk 'NR == 1 { print $2 }' "$checksum")
-local_archive_digest=$(sha256_file "$archive")
-if [ "$local_checksum_fields" != 2 ] ||
-    ! printf '%s\n' "$local_declared_digest" | grep -Eq '^[0-9a-fA-F]{64}$' ||
-    [ "$local_declared_name" != "$(basename "$archive")" ] ||
-    [ "$local_declared_digest" != "$local_archive_digest" ]; then
+if ! asset_pair_is_internally_valid "$archive" "$checksum"; then
     echo "prepared release archive/checksum pair is not internally exact" >&2
     exit 1
 fi
+local_archive_digest=$(sha256_file "$archive")
 
 asset_names=$(gh release view "$tag_name" --repo "$repository" --json assets --jq '.assets[].name')
 
@@ -56,14 +42,7 @@ fi
 if [ "$archive_exists" = true ] && [ "$checksum_exists" = true ]; then
     remote_archive="$remote_dir/$(basename "$archive")"
     remote_checksum="$remote_dir/$(basename "$checksum")"
-    checksum_fields=$(awk 'END { if (NR == 1) print NF; else print 0 }' "$remote_checksum")
-    declared_digest=$(awk 'NR == 1 { print $1 }' "$remote_checksum")
-    declared_name=$(awk 'NR == 1 { print $2 }' "$remote_checksum")
-    remote_archive_digest=$(sha256_file "$remote_archive")
-    if [ "$checksum_fields" = 2 ] &&
-        printf '%s\n' "$declared_digest" | grep -Eq '^[0-9a-fA-F]{64}$' &&
-        [ "$declared_name" = "$(basename "$archive")" ] &&
-        [ "$declared_digest" = "$remote_archive_digest" ]; then
+    if asset_pair_is_internally_valid "$remote_archive" "$remote_checksum"; then
         if cmp -s "$remote_archive" "$archive" && cmp -s "$remote_checksum" "$checksum"; then
             echo "Exact source-bound release asset pair already exists; preserving it"
             exit 0

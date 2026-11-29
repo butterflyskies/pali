@@ -946,9 +946,11 @@ case "$1 $2" in
         exit "${FAKE_GH_CREATE_EXIT:-0}"
         ;;
     'release view')
+        [ "${FAKE_GH_VIEW_EXIT:-0}" -eq 0 ] || exit "$FAKE_GH_VIEW_EXIT"
         printf '%s\n' "${FAKE_ASSETS:-}"
         ;;
     'release download')
+        [ "${FAKE_GH_DOWNLOAD_EXIT:-0}" -eq 0 ] || exit "$FAKE_GH_DOWNLOAD_EXIT"
         shift 3
         patterns=
         destination=
@@ -1004,7 +1006,7 @@ printf '%s  %s\n' "$(sha256sum "$archive" | awk '{ print $1 }')" "$(basename "$a
 # helper with a PATH that deliberately contains only the former digest tool.
 mac_bin="$tmp_dir/mac-bin"
 mkdir "$mac_bin"
-for tool in awk basename cmp cp grep mktemp rm shasum; do
+for tool in awk basename cmp cp dirname grep mktemp rm shasum; do
     ln -s "$(command -v "$tool")" "$mac_bin/$tool"
 done
 cp "$fake_bin/gh" "$mac_bin/gh"
@@ -1015,6 +1017,25 @@ PATH="$mac_bin" FAKE_ASSETS='' FAKE_GH_LOG="$tmp_dir/assets-macos.log" \
     "$repo_root/scripts/upload-release-asset-pair.sh" butterflyskies/pali v0.18.0 \
     "$archive" "$checksum"
 assert_output "$tmp_dir/assets-macos.log" "upload $archive $checksum"
+# Without any digest tool the shared validity check exits the caller instead
+# of returning false: a caller testing it as a condition would otherwise read
+# a valid pair as invalid and, in the status script, build on that misreading.
+no_digest_bin="$tmp_dir/no-digest-bin"
+mkdir "$no_digest_bin"
+for tool in awk basename grep; do
+    ln -s "$(command -v "$tool")" "$no_digest_bin/$tool"
+done
+if PATH="$no_digest_bin" /bin/sh -c '
+    . "$1/scripts/release-asset-pair-lib.sh"
+    if ! asset_pair_is_internally_valid "$2" "$3"; then
+        echo "condition read the pair as invalid"
+    fi
+    echo "caller continued"
+' sh "$repo_root" "$archive" "$checksum" > "$tmp_dir/no-digest.out" 2> "$tmp_dir/no-digest.err"; then
+    fail 'asset pair validity check without a digest tool did not exit its caller'
+fi
+assert_contains "$tmp_dir/no-digest.err" 'no SHA-256 tool available'
+[ ! -s "$tmp_dir/no-digest.out" ] || fail 'asset pair validity check without a digest tool returned to its caller'
 printf 'not a checksum\n' > "$tmp_dir/bad-local.sha256"
 if PATH="$fake_bin:$PATH" FAKE_ASSETS='' FAKE_GH_LOG="$tmp_dir/bad-local.log" \
     FAKE_REMOTE_DIR="$tmp_dir" \
@@ -1090,6 +1111,137 @@ PATH="$fake_bin:$PATH" FAKE_ASSETS="$(basename "$checksum")" \
     FAKE_GH_LOG="$tmp_dir/assets-checksum.log" FAKE_REMOTE_DIR="$checksum_remote" \
     "$repo_root/scripts/upload-release-asset-pair.sh" butterflyskies/pali v0.18.0 "$archive" "$checksum"
 assert_output "$tmp_dir/assets-checksum.log" "upload $archive"
+
+# A rerun skips a target's build only when the release already carries that
+# target's internally valid pair and the remote tag still resolves to the
+# release commit. A half or invalid pair builds, leaving the upload script to
+# decide; a moved tag or any failed lookup is fatal and decides nothing.
+pair_repo="$tmp_dir/pair-repo"
+pair_remote="$tmp_dir/pair-remote.git"
+mkdir "$pair_repo"
+git -C "$pair_repo" init -q
+git -C "$pair_repo" config user.name test
+git -C "$pair_repo" config user.email test@example.invalid
+git -C "$pair_repo" config commit.gpgsign false
+git -C "$pair_repo" config tag.gpgSign false
+printf 'pair\n' > "$pair_repo/file"
+git -C "$pair_repo" add file
+git -C "$pair_repo" commit -qm initial
+git -C "$pair_repo" tag -a -m v9.0.0 v9.0.0
+git init -q --bare "$pair_remote"
+git -C "$pair_repo" remote add pair-origin "$pair_remote"
+git -C "$pair_repo" push -q pair-origin HEAD:refs/heads/main refs/tags/v9.0.0
+pair_sha=$(git -C "$pair_repo" rev-parse HEAD)
+pair_asset=pali-v9.0.0-x86_64-unknown-linux-gnu.tar.gz
+pair_valid="$tmp_dir/pair-valid-remote"
+mkdir "$pair_valid"
+printf 'attached archive bytes\n' > "$pair_valid/$pair_asset"
+printf '%s  %s\n' "$(sha256sum "$pair_valid/$pair_asset" | awk '{ print $1 }')" "$pair_asset" \
+    > "$pair_valid/$pair_asset.sha256"
+pair_both="$pair_asset
+$pair_asset.sha256"
+
+# pair_status CASE ASSETS REMOTE_DIR [ENV=VALUE...]: run the status script for
+# the target asset; its output lands in pair-CASE.out, its log in pair-CASE.log.
+pair_status() {
+    pair_case=$1
+    pair_assets=$2
+    pair_dir=$3
+    shift 3
+    : > "$tmp_dir/pair-$pair_case.out"
+    (
+        cd "$pair_repo"
+        env PATH="$fake_bin:$PATH" TAG_SIGNING=none GH_TOKEN=test \
+            FAKE_ASSETS="$pair_assets" FAKE_REMOTE_DIR="$pair_dir" \
+            GITHUB_OUTPUT="$tmp_dir/pair-$pair_case.out" "$@" \
+            "$repo_root/scripts/release-asset-pair-status.sh" pair-origin \
+            butterflyskies/pali v9.0.0 "$pair_sha" main "$pair_asset" \
+            > "$tmp_dir/pair-$pair_case.log" 2>&1
+    )
+}
+
+# pair_expect CASE VALUE: the status step's whole output is attached=VALUE;
+# in particular the tag binding check's release_sha must not leak into it.
+pair_expect() {
+    [ "$(cat "$tmp_dir/pair-$1.out")" = "attached=$2" ] || \
+        fail "asset pair status case $1 did not output exactly attached=$2"
+}
+
+# pair_refuse CASE EXPECTED ASSETS REMOTE_DIR [ENV=VALUE...]: the status step
+# must fail, report EXPECTED, and leave no attached output to gate on.
+pair_refuse() {
+    pair_refuse_case=$1
+    pair_refuse_expected=$2
+    shift 2
+    if pair_status "$pair_refuse_case" "$@"; then
+        fail "asset pair status case $pair_refuse_case succeeded"
+    fi
+    assert_contains "$tmp_dir/pair-$pair_refuse_case.log" "$pair_refuse_expected"
+    if grep '^attached=' "$tmp_dir/pair-$pair_refuse_case.out" >/dev/null; then
+        fail "asset pair status case $pair_refuse_case failed but still reported attached"
+    fi
+}
+
+pair_status valid "$pair_both" "$pair_valid" || fail 'attached asset pair status lookup failed'
+pair_expect valid true
+
+pair_status none '' "$pair_valid" || fail 'absent asset pair status lookup failed'
+pair_expect none false
+pair_status archive-only "$pair_asset" "$pair_valid" || fail 'archive-only status lookup failed'
+pair_expect archive-only false
+pair_status checksum-only "$pair_asset.sha256" "$pair_valid" || fail 'checksum-only status lookup failed'
+pair_expect checksum-only false
+# Another target's pair is not this target's.
+pair_status other-target "pali-v9.0.0-universal-apple-darwin.tar.gz
+pali-v9.0.0-universal-apple-darwin.tar.gz.sha256" "$pair_valid" || fail 'other-target status lookup failed'
+pair_expect other-target false
+
+for pair_invalid in digest name fields lines; do
+    pair_dir="$tmp_dir/pair-invalid-$pair_invalid-remote"
+    mkdir "$pair_dir"
+    cp "$pair_valid/$pair_asset" "$pair_dir/$pair_asset"
+    case "$pair_invalid" in
+        digest) printf '%s  %s\n' "$(printf 'other\n' | sha256sum | awk '{ print $1 }')" "$pair_asset" ;;
+        name) printf '%s  %s\n' "$(sha256sum "$pair_dir/$pair_asset" | awk '{ print $1 }')" other.tar.gz ;;
+        fields) printf '%s  %s extra\n' "$(sha256sum "$pair_dir/$pair_asset" | awk '{ print $1 }')" "$pair_asset" ;;
+        # A valid first line does not excuse a second one.
+        lines) printf '%s  %s\n%s  %s\n' "$(sha256sum "$pair_dir/$pair_asset" | awk '{ print $1 }')" "$pair_asset" \
+            "$(sha256sum "$pair_dir/$pair_asset" | awk '{ print $1 }')" other.tar.gz ;;
+    esac > "$pair_dir/$pair_asset.sha256"
+    pair_status "invalid-$pair_invalid" "$pair_both" "$pair_dir" || \
+        fail "invalid ($pair_invalid) asset pair status lookup failed"
+    pair_expect "invalid-$pair_invalid" false
+done
+
+pair_refuse view-error 'release asset lookup failed' "$pair_both" "$pair_valid" FAKE_GH_VIEW_EXIT=1
+pair_refuse download-error 'release asset download failed' "$pair_both" "$pair_valid" FAKE_GH_DOWNLOAD_EXIT=1
+
+# The asset name is also the download's file name under the scratch directory,
+# so a path is refused before any lookup, with no attached output to gate on.
+: > "$tmp_dir/pair-slash.out"
+if (
+    cd "$pair_repo"
+    env PATH="$fake_bin:$PATH" TAG_SIGNING=none GH_TOKEN=test \
+        FAKE_ASSETS="$pair_both" FAKE_REMOTE_DIR="$pair_valid" \
+        GITHUB_OUTPUT="$tmp_dir/pair-slash.out" \
+        "$repo_root/scripts/release-asset-pair-status.sh" pair-origin \
+        butterflyskies/pali v9.0.0 "$pair_sha" main "../$pair_asset" \
+        > "$tmp_dir/pair-slash.log" 2>&1
+); then
+    fail 'asset pair status accepted an asset name containing a path separator'
+fi
+assert_contains "$tmp_dir/pair-slash.log" 'invalid release asset name'
+[ ! -s "$tmp_dir/pair-slash.out" ] || fail 'asset pair status refused an asset name but still reported attached'
+
+# The tag is retargeted last: a valid attached pair must not skip once the
+# tag no longer names the release commit.
+printf 'moved\n' >> "$pair_repo/file"
+git -C "$pair_repo" commit -qam moved
+git -C "$pair_repo" push -q pair-origin HEAD:refs/heads/main
+git -C "$pair_repo" tag -f -a -m v9.0.0 v9.0.0 >/dev/null
+git -C "$pair_repo" push -q --force pair-origin refs/tags/v9.0.0
+pair_refuse tag-moved "resolves to $(git -C "$pair_repo" rev-parse HEAD), not checked-out commit $pair_sha" \
+    "$pair_both" "$pair_valid"
 
 oci_fixture="$tmp_dir/oci-fixture"
 mkdir "$oci_fixture"
@@ -1179,6 +1331,46 @@ assert_contains "$repo_root/.github/workflows/release.yml" 'workflow_dispatch:'
 assert_contains "$repo_root/.github/workflows/release.yml" "github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name"
 assert_contains "$repo_root/.github/workflows/release.yml" '--repo "${{ github.repository }}"'
 assert_contains "$repo_root/.github/workflows/release.yml" 'scripts/upload-release-asset-pair.sh'
+# A rerun skips a target's build only through the asset-pair status step:
+# it runs before every build step, and every step after it is gated on its
+# output reading anything but true, so a missing output builds, never skips.
+assert_active "$repo_root/.github/workflows/release.yml" 'id: asset-pair'
+assert_active "$repo_root/.github/workflows/release.yml" '../.release-control/scripts/release-asset-pair-status.sh origin \'
+assert_active "$repo_root/.github/workflows/release.yml" '"${{ github.repository }}" "$TAG_NAME" "$(git rev-parse HEAD)" "$DEFAULT_BRANCH" \'
+assert_active "$repo_root/.github/workflows/release.yml" '"pali-${TAG_NAME}-${{ matrix.target }}.tar.gz"'
+assert_contains "$repo_root/scripts/release-asset-pair-status.sh" '"$script_dir/verify-remote-release-tag.sh"'
+assert_contains "$repo_root/scripts/release-asset-pair-status.sh" '. "$script_dir/release-asset-pair-lib.sh"'
+assert_contains "$repo_root/scripts/upload-release-asset-pair.sh" '. "$script_dir/release-asset-pair-lib.sh"'
+# One line per publish-binaries step: its first line, a tab, its if condition.
+awk '
+    /^  publish-binaries:/ { in_job = 1; next }
+    in_job && /^  [^[:space:]#]/ { in_job = 0 }
+    !in_job { next }
+    /^      - / { if (key != "") print key "\t" cond; key = substr($0, 9); cond = ""; next }
+    key != "" && /^        if: / { cond = substr($0, 13) }
+    END { if (key != "") print key "\t" cond }
+' "$repo_root/.github/workflows/release.yml" > "$tmp_dir/publish-binaries-steps"
+awk -F '\t' -v gate="steps.asset-pair.outputs.attached != 'true'" '
+    $1 == "name: Check for attached release asset pair" {
+        status = NR
+        if ($2 != "") { print "the asset-pair status step is itself conditional"; bad = 1 }
+        next
+    }
+    !status { next }
+    {
+        tail = " && " gate
+        matrix_gated = index($2, "matrix.target == ") == 1 && index($2, "||") == 0 &&
+            length($2) > length(tail) && substr($2, length($2) - length(tail) + 1) == tail
+        if ($2 != gate && !matrix_gated) { print "ungated after the asset-pair status step: " $1; bad = 1 }
+        after[$1] = 1
+    }
+    END {
+        if (!status) { print "no asset-pair status step"; exit 1 }
+        n = split("name: Install system dependencies|uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)|name: Install cargo-auditable|name: Build|name: Install deterministic archive tool on macOS|name: Package and upload", build, "|")
+        for (i = 1; i <= n; i++) if (!(build[i] in after)) { print "not after the asset-pair status step: " build[i]; bad = 1 }
+        exit bad
+    }
+' "$tmp_dir/publish-binaries-steps" >&2 || fail 'publish-binaries build steps are not gated on the asset-pair status step'
 assert_contains "$repo_root/.github/workflows/release.yml" 'brew install gnu-tar'
 assert_contains "$repo_root/.github/workflows/release.yml" 'tar_command=gtar'
 assert_contains "$repo_root/.github/workflows/release.yml" '"$tar_command" --sort=name --mtime="@${source_date_epoch}"'

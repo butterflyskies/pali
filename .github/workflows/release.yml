@@ -134,16 +134,32 @@ jobs:
           ref: ${{ needs.create-release.outputs.release_sha }}
           path: release-source
           persist-credentials: false
+      # A rerun skips everything below for a target whose valid pair is
+      # already attached while the tag still names this commit. Gate on
+      # "not true", so a missing output builds rather than skips.
+      - name: Check for attached release asset pair
+        id: asset-pair
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          ../.release-control/scripts/release-asset-pair-status.sh origin \
+            "${{ github.repository }}" "$TAG_NAME" "$(git rev-parse HEAD)" "$DEFAULT_BRANCH" \
+            "pali-${TAG_NAME}-${{ matrix.target }}.tar.gz"
       - name: Install system dependencies
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && steps.asset-pair.outputs.attached != 'true'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
+        if: steps.asset-pair.outputs.attached != 'true'
         with:
           toolchain: stable
           targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
       - name: Install cargo-auditable
+        if: steps.asset-pair.outputs.attached != 'true'
         run: cargo install cargo-auditable@0.7.4 --locked
       - name: Build
+        if: steps.asset-pair.outputs.attached != 'true'
         run: |
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-gnu)
@@ -162,9 +178,10 @@ jobs:
               ;;
           esac
       - name: Install deterministic archive tool on macOS
-        if: matrix.target == 'universal-apple-darwin'
+        if: matrix.target == 'universal-apple-darwin' && steps.asset-pair.outputs.attached != 'true'
         run: brew install gnu-tar
       - name: Package and upload
+        if: steps.asset-pair.outputs.attached != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.create-release.outputs.tag_name }}

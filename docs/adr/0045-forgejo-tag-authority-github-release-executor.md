@@ -117,11 +117,17 @@ cannot race the push run. Manual repair of the release itself runs only after
 that workflow succeeds, proceeds as above, and still never mutates an image.
 
 Binary archives use a stable member order, release-commit timestamp, numeric
-ownership, and timestamp-free gzip header. Existing archive/checksum pairs are
-preserved only when internally valid and byte-identical to the freshly prepared
-pair. A mismatch fails closed for separately authorized investigation rather
-than blessing or silently replacing different bytes; either exact half of a
-partial pair may be repaired without mutating the half already present.
+ownership, and timestamp-free gzip header. Before building a target, a rerun
+checks the release for that target's archive/checksum pair. When both halves
+are attached, the checksum names and matches the archive, and the tag still
+resolves to the release commit, the attached pair is reused as is and the
+target is not rebuilt. That binding is to the release and its tag; the assets
+themselves record no commit. In every other case the target is built, and an
+existing pair is preserved only when internally valid and byte-identical to the
+freshly prepared pair. A mismatch fails closed for separately authorized
+investigation rather than blessing or silently replacing different bytes;
+either exact half of a partial pair may be repaired without mutating the half
+already present.
 
 GitHub must protect `refs/tags/v*` with a ruleset that permits creation only by
 the configured Forgejo mirror identity and prohibits update or deletion. The
