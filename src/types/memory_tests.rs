@@ -92,6 +92,24 @@ fn validate_name_rejects_empty_component() {
     assert!(MemoryName::validate("/absolute").is_err());
 }
 
+// The depth limit is three components. These two pin the boundary from both
+// sides: `> 3` loosened to `> 4` accepts "a/b/c/d", tightened to `> 2` (or
+// `>= 3`) rejects "a/b/c".
+
+#[test]
+fn memory_name_depth_three_accepted() {
+    let name = MemoryName::new("a/b/c").unwrap();
+    assert_eq!(name.as_str(), "a/b/c");
+}
+
+#[test]
+fn memory_name_depth_four_rejected() {
+    assert!(matches!(
+        MemoryName::new("a/b/c/d"),
+        Err(MemoryError::InvalidInput { .. })
+    ));
+}
+
 // --- Memory round-trip ---
 
 fn make_memory() -> Memory {
@@ -152,6 +170,58 @@ fn round_trip_no_source() {
     assert!(!md.contains("source:"));
     let parsed = Memory::from_markdown(&md).unwrap();
     assert_eq!(parsed.metadata.source, None);
+}
+
+// Regression for #277: from_markdown used to trim every leading '\n' after
+// the closing delimiter, so this content came back as "leading".
+#[test]
+fn round_trip_content_with_leading_newlines() {
+    let original = Memory {
+        content: "\n\nleading".to_string(),
+        ..make_memory()
+    };
+    let parsed = Memory::from_markdown(&original.to_markdown().unwrap()).unwrap();
+    assert_eq!(parsed.content, "\n\nleading");
+}
+
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Content assembled from pieces chosen to sit on the parser's seams:
+    /// leading newlines next to the separator, and `---` lines that could be
+    /// mistaken for a frontmatter delimiter. `.` excludes '\n', so the
+    /// newlines come only from the explicit pieces.
+    fn content_strategy() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            Just("\n".to_string()),
+            Just("---".to_string()),
+            Just("\n---\n".to_string()),
+            Just("---\n".to_string()),
+            ".{0,8}",
+        ];
+        proptest::collection::vec(piece, 0..12).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        /// to_markdown then from_markdown returns the content byte for byte,
+        /// with name, scope and tags intact. Fails if the body parse trims
+        /// more than the one separator newline, or if a `---` line in the
+        /// body is taken for the closing delimiter.
+        #[test]
+        fn markdown_round_trip_preserves_content(content in content_strategy()) {
+            let original = Memory {
+                content,
+                ..make_memory()
+            };
+            let rendered = original.to_markdown().expect("to_markdown");
+            let parsed = Memory::from_markdown(&rendered).expect("from_markdown");
+            prop_assert_eq!(&parsed.content, &original.content);
+            prop_assert_eq!(&parsed.name, &original.name);
+            prop_assert_eq!(&parsed.metadata.scope, &original.metadata.scope);
+            prop_assert_eq!(&parsed.metadata.tags, &original.metadata.tags);
+        }
+    }
 }
 
 #[test]

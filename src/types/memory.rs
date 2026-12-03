@@ -293,8 +293,12 @@ impl Memory {
             })?;
 
         let yaml_str = &rest[..end_marker];
-        // +5 = "\n---\n".len(); skip optional leading newline in body
-        let body = rest[end_marker + 5..].trim_start_matches('\n');
+        // +5 = "\n---\n".len(). `to_markdown` writes exactly one separator
+        // newline before the body; strip at most that one, so content that
+        // itself begins with '\n' round-trips. A hand-written file with no
+        // blank line after the closing `---` parses unchanged.
+        let after = &rest[end_marker + 5..];
+        let body = after.strip_prefix('\n').unwrap_or(after);
 
         // Decode scalar names directly. Internally tagged enums buffer their
         // fields and can reinterpret legacy unquoted names such as `on`.
