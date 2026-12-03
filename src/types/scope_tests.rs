@@ -376,3 +376,216 @@ fn validate_branch_name_rejects_git_invalid_refs() {
     assert!(validate_branch_name("foo.lockx").is_ok());
     assert!(validate_branch_name("foo.hidden/bar").is_ok());
 }
+
+// --- Reserved keywords that are also valid paths ---
+
+/// Pins today's behaviour, not an endorsement: `"global"` is a valid
+/// `ScopePath`, but its `Display` form parses back as `Root`, so
+/// `Path("global")` does not survive a string round trip. The round-trip
+/// properties below exclude it for that reason; this test turns red if
+/// the collision is resolved either way, so the exclusion can be lifted.
+#[test]
+fn scope_path_global_collides_with_root_in_string_form() {
+    let p = path("global");
+    assert_eq!(p.to_string(), "global");
+    assert_eq!(p.to_string().parse::<Scope>().unwrap(), Scope::Root);
+}
+
+/// Same collision for `ScopeFilter`: `Subtree("global")` and
+/// `Subtree("all")` are constructible but their path strings parse as
+/// `RootOnly` and `All`.
+#[test]
+fn scope_filter_keyword_subtrees_collide_in_string_form() {
+    assert_eq!(
+        "global".parse::<ScopeFilter>().unwrap(),
+        ScopeFilter::RootOnly
+    );
+    assert_eq!("all".parse::<ScopeFilter>().unwrap(), ScopeFilter::All);
+    assert!(ScopePath::new("global").is_ok());
+    assert!(ScopePath::new("all").is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Property-based tests (#277)
+// ---------------------------------------------------------------------------
+
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Independent oracle for scope-path validity, written from the
+    /// grammar rather than from `ScopePath::validate`: 1–10 `/`-separated
+    /// components, each non-empty, not starting with `.`, and made only of
+    /// `char::is_alphanumeric` characters or `-`, `_`, `.`. The character
+    /// rule is Unicode-wide on purpose — it pins current behaviour, so a
+    /// switch to ASCII-only validation fails `validation_matches_oracle`.
+    fn oracle(s: &str) -> bool {
+        let components: Vec<&str> = s.split('/').collect();
+        (1..=10).contains(&components.len())
+            && components.iter().all(|c| {
+                !c.is_empty()
+                    && !c.starts_with('.')
+                    && c.chars()
+                        .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            })
+    }
+
+    /// Characters a valid component may contain, including non-ASCII
+    /// alphanumerics (`é`, full-width digit one) so the Unicode-wide rule
+    /// is exercised, not just ASCII.
+    fn component_char() -> impl Strategy<Value = char> {
+        prop_oneof![
+            6 => proptest::char::range('a', 'z'),
+            2 => proptest::char::range('A', 'Z'),
+            2 => proptest::char::range('0', '9'),
+            1 => Just('\u{e9}'),
+            1 => Just('\u{ff11}'),
+            1 => Just('-'),
+            1 => Just('_'),
+            1 => Just('.'),
+        ]
+    }
+
+    /// A component valid by construction: first char never `.`.
+    fn valid_component() -> impl Strategy<Value = String> {
+        (
+            component_char().prop_filter("no leading dot", |c| *c != '.'),
+            proptest::collection::vec(component_char(), 0..8),
+        )
+            .prop_map(|(first, rest)| std::iter::once(first).chain(rest).collect())
+    }
+
+    /// A component that is usually valid but sometimes carries one of the
+    /// defects the validator must catch (an inserted `/` may instead split
+    /// it into two valid components; the oracle decides). The valid arm is
+    /// weighted so that whole multi-component strings still pass often
+    /// (roughly a third of `near_valid_scope` output, by estimate).
+    fn near_valid_component() -> impl Strategy<Value = String> {
+        let bad_char = prop_oneof![
+            Just('\0'),
+            Just(' '),
+            Just('/'),
+            Just('\\'),
+            Just(':'),
+            Just('\u{2014}'),
+        ];
+        prop_oneof![
+            24 => valid_component(),
+            1 => Just(String::new()),
+            1 => Just("..".to_string()),
+            1 => valid_component().prop_map(|c| format!(".{c}")),
+            2 => (valid_component(), bad_char, any::<prop::sample::Index>()).prop_map(
+                |(c, bad, at)| {
+                    let mut chars: Vec<char> = c.chars().collect();
+                    chars.insert(at.index(chars.len() + 1), bad);
+                    chars.into_iter().collect()
+                }
+            ),
+        ]
+    }
+
+    /// Strings near the validity boundary: 1–12 components (so the depth
+    /// limit is crossed regularly), occasionally with a leading `/`.
+    fn near_valid_scope() -> impl Strategy<Value = String> {
+        (
+            proptest::collection::vec(near_valid_component(), 1..=12),
+            proptest::bool::weighted(0.05),
+        )
+            .prop_map(|(components, leading_slash)| {
+                let joined = components.join("/");
+                if leading_slash {
+                    format!("/{joined}")
+                } else {
+                    joined
+                }
+            })
+    }
+
+    /// Boundary-heavy strings mixed with arbitrary ones, so both the
+    /// accept and reject sides are hit routinely.
+    fn scope_candidate() -> impl Strategy<Value = String> {
+        prop_oneof![
+            3 => near_valid_scope(),
+            1 => any::<String>(),
+        ]
+    }
+
+    /// Valid scope paths by construction (1–10 valid components).
+    fn valid_scope_path() -> impl Strategy<Value = ScopePath> {
+        proptest::collection::vec(valid_component(), 1..=10)
+            .prop_map(|components| ScopePath::new(components.join("/")).expect("valid by grammar"))
+    }
+
+    /// `Scope` values whose string form is unambiguous: `Path("global")`
+    /// is excluded (see `scope_path_global_collides_with_root_in_string_form`).
+    fn scope_value() -> impl Strategy<Value = Scope> {
+        prop_oneof![
+            1 => Just(Scope::Root),
+            4 => valid_scope_path()
+                .prop_filter("not the root keyword", |p| p.as_str() != "global")
+                .prop_map(Scope::Path),
+        ]
+    }
+
+    /// `ScopeFilter` values whose string form is unambiguous; keyword
+    /// subtrees are excluded (see
+    /// `scope_filter_keyword_subtrees_collide_in_string_form`).
+    fn scope_filter_value() -> impl Strategy<Value = ScopeFilter> {
+        prop_oneof![
+            1 => Just(ScopeFilter::RootOnly),
+            1 => Just(ScopeFilter::All),
+            4 => valid_scope_path()
+                .prop_filter("not a filter keyword", |p| {
+                    p.as_str() != "global" && p.as_str() != "all"
+                })
+                .prop_map(ScopeFilter::Subtree),
+        ]
+    }
+
+    /// `ScopeFilter` has no `Display`; this is the string form its
+    /// `FromStr` documents (`global`, `all`, bare path).
+    fn render_filter(filter: &ScopeFilter) -> String {
+        match filter {
+            ScopeFilter::RootOnly => "global".to_string(),
+            ScopeFilter::All => "all".to_string(),
+            ScopeFilter::Subtree(p) => p.as_str().to_string(),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// The public parse entry point accepts exactly the oracle's
+        /// language. Red if any check in `ScopePath::validate` is dropped,
+        /// tightened (e.g. ASCII-only), or loosened.
+        #[test]
+        fn validation_matches_oracle(s in scope_candidate()) {
+            prop_assert_eq!(s.parse::<Scope>().is_ok(), oracle(&s), "input: {:?}", s);
+            prop_assert_eq!(ScopePath::new(s.clone()).is_ok(), oracle(&s), "input: {:?}", s);
+        }
+
+        /// parse ∘ Display is the identity on `Scope` values.
+        #[test]
+        fn scope_display_from_str_round_trips(scope in scope_value()) {
+            let parsed: Scope = scope.to_string().parse().expect("displayed scope parses");
+            prop_assert_eq!(parsed, scope);
+        }
+
+        /// Display ∘ parse is the identity on accepted input bytes: the
+        /// parser does not normalise what it accepts.
+        #[test]
+        fn accepted_scopes_display_byte_identically(s in scope_candidate()) {
+            if let Ok(scope) = s.parse::<Scope>() {
+                prop_assert_eq!(scope.to_string(), s);
+            }
+        }
+
+        /// parse ∘ render is the identity on `ScopeFilter` values,
+        /// including `RootOnly` (`global`) and `All` (`all`).
+        #[test]
+        fn scope_filter_round_trips(filter in scope_filter_value()) {
+            let parsed: ScopeFilter = render_filter(&filter).parse().expect("rendered filter parses");
+            prop_assert_eq!(parsed, filter);
+        }
+    }
+}
