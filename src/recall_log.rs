@@ -1037,4 +1037,209 @@ mod tests {
         assert_eq!(bucket.not_applied, 1);
         assert_eq!(bucket.unknown, 0);
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::HashSet;
+
+        const VERDICTS: [&str; 3] = ["applied", "not_applied", "maybe"];
+        const SESSION: &str = "sess-prop";
+
+        /// The bucket `recall_stats` promises for a logged distance: none for
+        /// the negative lexical-only sentinel range, else
+        /// `min(trunc(d * 20), 19)`. SQLite evaluates `distance * 20` as an f64
+        /// product and `CAST(.. AS INTEGER)` truncates toward zero (saturating),
+        /// which is exactly `(d * 20.0) as i64`; computing the index any other
+        /// way (e.g. `d / 0.05`) disagrees on some edges.
+        fn expected_bucket(d: f64) -> Option<usize> {
+            if d < 0.0 {
+                None
+            } else {
+                Some(((d * 20.0) as i64).min(19) as usize)
+            }
+        }
+
+        /// Exact edges `k / 20` (both sides of 1.0), points just below an
+        /// edge, zero, the `-1.0` sentinel, and arbitrary values either side of
+        /// `[0, 1)`.
+        fn distance() -> impl Strategy<Value = f64> {
+            prop_oneof![
+                (0u32..=40).prop_map(|k| f64::from(k) / 20.0),
+                (1u32..=40).prop_map(|k| f64::from(k) / 20.0 - 1e-9),
+                Just(0.0),
+                Just(-1.0),
+                -2.0f64..3.0,
+            ]
+        }
+
+        fn open_log() -> (tempfile::TempDir, RecallLog) {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("recall_log.sqlite");
+            let log = RecallLog::open(&path, Duration::from_secs(5)).unwrap();
+            (dir, log)
+        }
+
+        fn log_distances(log: &RecallLog, recall_id: &str, distances: &[f64]) {
+            let results: Vec<RecallResult> = distances
+                .iter()
+                .enumerate()
+                .map(|(i, &distance)| RecallResult {
+                    memory_name: format!("m{i}"),
+                    scope: "global".to_string(),
+                    rank: i,
+                    distance,
+                })
+                .collect();
+            log.log_results(recall_id, SESSION, &results).unwrap();
+        }
+
+        /// (total, applied, not_applied, maybe, unknown)
+        fn counters(b: &DistanceBucket) -> [u64; 5] {
+            [b.total, b.applied, b.not_applied, b.maybe, b.unknown]
+        }
+
+        /// The edges `k / 20` are exactly representable products
+        /// (`(k / 20.0) * 20.0 == k` in f64), so each opens its own bucket;
+        /// 1.0 and above clamp into the last one.
+        #[test]
+        fn bucket_edges_land_in_their_own_bucket() {
+            for k in 0u32..=20 {
+                let (_dir, log) = open_log();
+                log_distances(
+                    &log,
+                    &RecallLog::generate_recall_id(),
+                    &[f64::from(k) / 20.0],
+                );
+                let stats = log.recall_stats().unwrap();
+                let want = (k as usize).min(19);
+                for (i, b) in stats.iter().enumerate() {
+                    assert_eq!(b.total, u64::from(i == want), "edge {k}/20, bucket {i}");
+                }
+            }
+        }
+
+        // Each case opens a fresh SQLite database in WAL mode and runs several
+        // connections against it, so 64 cases (not the default 256) keeps the
+        // module fast while every case still logs up to 40 distances.
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            /// Every non-negative distance is counted in bucket
+            /// `min(trunc(d * 20), 19)` and negatives in none. Red if the
+            /// multiplier or the clamp in the SQL changes, if `>= 0.0` becomes
+            /// `> 0.0` (zero drops out), or if the Rust side skips or shifts a
+            /// returned bucket index.
+            #[test]
+            fn each_distance_lands_in_its_bucket(
+                distances in prop::collection::vec(distance(), 1..40),
+            ) {
+                let (_dir, log) = open_log();
+                log_distances(&log, &RecallLog::generate_recall_id(), &distances);
+                let stats = log.recall_stats().unwrap();
+                prop_assert_eq!(stats.len(), 20);
+                for (i, b) in stats.iter().enumerate() {
+                    let want = distances
+                        .iter()
+                        .filter(|&&d| expected_bucket(d) == Some(i))
+                        .count() as u64;
+                    prop_assert_eq!(b.total, want, "bucket {} for {:?}", i, distances);
+                    prop_assert_eq!(b.unknown, want, "bucket {} unmarked", i);
+                }
+            }
+
+            /// With arbitrary verdicts, each bucket's four status counters
+            /// equal the verdicts logged into it, they partition `total`, and
+            /// the totals sum to the count of non-negative distances. Red if
+            /// two status counters are swapped or a status `CASE` miscounts.
+            #[test]
+            fn bucket_counters_match_verdicts(
+                events in prop::collection::vec(
+                    (distance(), prop::option::of(0usize..3)),
+                    1..40,
+                ),
+            ) {
+                let (_dir, log) = open_log();
+                let recall_id = RecallLog::generate_recall_id();
+                let distances: Vec<f64> = events.iter().map(|e| e.0).collect();
+                log_distances(&log, &recall_id, &distances);
+                for (i, (_, verdict)) in events.iter().enumerate() {
+                    if let Some(v) = verdict {
+                        let rows = log
+                            .mark_applied(&recall_id, &format!("m{i}"), SESSION, VERDICTS[*v], None, "low")
+                            .unwrap();
+                        prop_assert_eq!(rows, 1);
+                    }
+                }
+                let stats = log.recall_stats().unwrap();
+                for (i, b) in stats.iter().enumerate() {
+                    let mut want = [0u64; 5];
+                    for (d, verdict) in &events {
+                        if expected_bucket(*d) == Some(i) {
+                            want[0] += 1;
+                            want[verdict.map_or(4, |v| v + 1)] += 1;
+                        }
+                    }
+                    prop_assert_eq!(counters(b), want, "bucket {} for {:?}", i, events);
+                    prop_assert_eq!(b.total, b.applied + b.not_applied + b.maybe + b.unknown);
+                }
+                let non_negative = distances.iter().filter(|&&d| d >= 0.0).count() as u64;
+                prop_assert_eq!(stats.iter().map(|b| b.total).sum::<u64>(), non_negative);
+            }
+
+            /// Marking one event moves exactly one counter pair: its bucket's
+            /// verdict counter up by one and `unknown` down by one. A negative
+            /// (lexical-only) event moves nothing. Red if a verdict is counted
+            /// under another status or in another bucket.
+            #[test]
+            fn marking_moves_only_that_buckets_counter(
+                distances in prop::collection::vec(distance(), 1..40),
+                pick in any::<prop::sample::Index>(),
+                verdict in 0usize..3,
+            ) {
+                let (_dir, log) = open_log();
+                let recall_id = RecallLog::generate_recall_id();
+                log_distances(&log, &recall_id, &distances);
+                let before: Vec<[u64; 5]> = log.recall_stats().unwrap().iter().map(counters).collect();
+                let target = pick.index(distances.len());
+                let rows = log
+                    .mark_applied(&recall_id, &format!("m{target}"), SESSION, VERDICTS[verdict], None, "low")
+                    .unwrap();
+                prop_assert_eq!(rows, 1);
+                let after: Vec<[u64; 5]> = log.recall_stats().unwrap().iter().map(counters).collect();
+                let mut want = before.clone();
+                if let Some(b) = expected_bucket(distances[target]) {
+                    want[b][verdict + 1] += 1;
+                    want[b][4] -= 1;
+                }
+                prop_assert_eq!(after, want, "marked m{} ({}) {}", target, distances[target], VERDICTS[verdict]);
+            }
+
+            /// `generate_recall_id` documents a unique id per batch; ids
+            /// generated concurrently on several threads never collide. Red
+            /// if the id were derived from a clock or a per-thread counter.
+            #[test]
+            fn recall_ids_are_distinct_across_threads(
+                threads in 1usize..8,
+                per_thread in 1usize..64,
+            ) {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        std::thread::spawn(move || {
+                            (0..per_thread)
+                                .map(|_| RecallLog::generate_recall_id())
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let ids: Vec<String> = handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap())
+                    .collect();
+                let distinct: HashSet<&String> = ids.iter().collect();
+                prop_assert_eq!(distinct.len(), threads * per_thread);
+                prop_assert!(ids.iter().all(|id| id.starts_with("r_")));
+            }
+        }
+    }
 }
