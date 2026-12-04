@@ -222,6 +222,189 @@ mod properties {
             prop_assert_eq!(&parsed.metadata.tags, &original.metadata.tags);
         }
     }
+
+    /// Independent oracle for memory-name validity, written from the rules
+    /// rather than from `MemoryName::validate`: 1–3 `/`-separated
+    /// components, each non-empty, not starting with `.`, and made only of
+    /// `char::is_alphanumeric` characters or `-`, `_`, `.`.
+    ///
+    /// The character rule is Unicode-wide because the validator is today
+    /// (`is_alphanumeric`, not `is_ascii_alphanumeric`). This pins current
+    /// behaviour pending Lina's word on whether non-ASCII names are
+    /// intended; a switch either way fails `name_validation_matches_oracle`
+    /// and this oracle should then be changed on purpose.
+    fn oracle(s: &str) -> bool {
+        let components: Vec<&str> = s.split('/').collect();
+        (1..=3).contains(&components.len())
+            && components.iter().all(|c| {
+                !c.is_empty()
+                    && !c.starts_with('.')
+                    && c.chars()
+                        .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            })
+    }
+
+    /// Characters a valid component may contain, including non-ASCII
+    /// alphanumerics (`é`, full-width digit one) so the Unicode-wide rule
+    /// is exercised, not just ASCII.
+    fn name_char() -> impl Strategy<Value = char> {
+        prop_oneof![
+            6 => proptest::char::range('a', 'z'),
+            2 => proptest::char::range('A', 'Z'),
+            2 => proptest::char::range('0', '9'),
+            1 => Just('\u{e9}'),
+            1 => Just('\u{ff11}'),
+            1 => Just('-'),
+            1 => Just('_'),
+            1 => Just('.'),
+        ]
+    }
+
+    /// A component valid by construction: first char never `.`.
+    fn valid_component() -> impl Strategy<Value = String> {
+        (
+            name_char().prop_filter("no leading dot", |c| *c != '.'),
+            proptest::collection::vec(name_char(), 0..8),
+        )
+            .prop_map(|(first, rest)| std::iter::once(first).chain(rest).collect())
+    }
+
+    /// A component that is usually valid but sometimes carries one of the
+    /// defects the validator must catch: empty (so `a//b` once joined),
+    /// `..`, a leading `.`, or one disallowed character inserted at a random
+    /// position. An inserted `/` may instead split it into two valid
+    /// components; the oracle decides.
+    fn near_valid_component() -> impl Strategy<Value = String> {
+        let bad_char = prop_oneof![
+            Just('\0'),
+            Just(' '),
+            Just('\n'),
+            Just('/'),
+            Just('\\'),
+            Just(':'),
+            Just('@'),
+            Just(';'),
+            Just('\u{2014}'),
+            Just('\u{200b}'),
+            Just('\u{1f600}'),
+        ];
+        prop_oneof![
+            24 => valid_component(),
+            1 => Just(String::new()),
+            1 => Just("..".to_string()),
+            1 => valid_component().prop_map(|c| format!(".{c}")),
+            2 => (valid_component(), bad_char, any::<prop::sample::Index>()).prop_map(
+                |(c, bad, at)| {
+                    let mut chars: Vec<char> = c.chars().collect();
+                    chars.insert(at.index(chars.len() + 1), bad);
+                    chars.into_iter().collect()
+                }
+            ),
+        ]
+    }
+
+    /// Names near the validity boundary: 1–5 components, so both sides of
+    /// the depth limit of 3 come up, occasionally with a leading or
+    /// trailing `/`.
+    fn near_valid_name() -> impl Strategy<Value = String> {
+        (
+            proptest::collection::vec(near_valid_component(), 1..=5),
+            proptest::bool::weighted(0.05),
+            proptest::bool::weighted(0.05),
+        )
+            .prop_map(|(components, leading, trailing)| {
+                let mut joined = components.join("/");
+                if leading {
+                    joined.insert(0, '/');
+                }
+                if trailing {
+                    joined.push('/');
+                }
+                joined
+            })
+    }
+
+    /// Fixed inputs on each rule's edge, so every run hits them rather
+    /// than relying on the random arms to reach them.
+    const NAME_EDGES: &[&str] = &[
+        "",
+        "/",
+        "//",
+        "a/",
+        "/a",
+        "a//b",
+        ".",
+        "..",
+        ".a",
+        "a/.b",
+        "a/../b",
+        "a..b",
+        "a.",
+        "\u{e9}",
+        "\u{ff11}",
+        "a b",
+        "a\0b",
+        "a/b/c",
+        "a/b/c/",
+        "a/b/c/d",
+        "a/b/c/d/e",
+    ];
+
+    /// Boundary-heavy names mixed with fixed edges and arbitrary strings,
+    /// so both the accept and reject sides are hit routinely.
+    fn name_candidate() -> impl Strategy<Value = String> {
+        prop_oneof![
+            6 => near_valid_name(),
+            1 => proptest::sample::select(NAME_EDGES).prop_map(String::from),
+            2 => any::<String>(),
+        ]
+    }
+
+    /// Names valid by construction: 1–3 valid components.
+    fn valid_name() -> impl Strategy<Value = String> {
+        proptest::collection::vec(valid_component(), 1..=3).prop_map(|c| c.join("/"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// `MemoryName::new` and `FromStr` accept exactly the oracle's
+        /// language. Red if any check in `MemoryName::validate` is dropped
+        /// (empty component, dot prefix), loosened or tightened (depth
+        /// `> 3`), or the character rule changes between Unicode-wide and
+        /// ASCII-only.
+        #[test]
+        fn name_validation_matches_oracle(s in name_candidate()) {
+            prop_assert_eq!(MemoryName::new(s.as_str()).is_ok(), oracle(&s), "input: {:?}", s);
+            prop_assert_eq!(s.parse::<MemoryName>().is_ok(), oracle(&s), "input: {:?}", s);
+        }
+
+        /// A valid name displays byte-identically and re-parses, through
+        /// `FromStr` and through serde, to an equal `MemoryName`.
+        #[test]
+        fn name_display_from_str_round_trips(s in valid_name()) {
+            prop_assert!(oracle(&s), "generator produced an invalid name: {:?}", s);
+            let name = MemoryName::new(s.as_str()).expect("valid by construction");
+            prop_assert_eq!(name.to_string(), s.as_str());
+            prop_assert_eq!(name.as_str(), s.as_str());
+            let reparsed: MemoryName = name.to_string().parse().expect("displayed name parses");
+            prop_assert_eq!(&reparsed, &name);
+            let json = serde_json::to_string(&name).expect("serialize");
+            let deserialized: MemoryName = serde_json::from_str(&json).expect("deserialize");
+            prop_assert_eq!(&deserialized, &name);
+        }
+
+        /// Display ∘ parse is the identity on accepted input bytes: the
+        /// validator does not normalise what it accepts.
+        #[test]
+        fn accepted_names_display_byte_identically(s in name_candidate()) {
+            if let Ok(name) = MemoryName::new(s.as_str()) {
+                prop_assert_eq!(name.to_string(), s.as_str());
+                let reparsed: MemoryName = s.parse().expect("accepted name re-parses");
+                prop_assert_eq!(reparsed, name);
+            }
+        }
+    }
 }
 
 #[test]
