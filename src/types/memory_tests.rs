@@ -405,6 +405,80 @@ mod properties {
             }
         }
     }
+
+    /// Scope paths valid by construction: 1–3 components under the same
+    /// character and leading-dot rules as names.
+    fn scope_path() -> impl Strategy<Value = String> {
+        proptest::collection::vec(valid_component(), 1..=3).prop_map(|c| c.join("/"))
+    }
+
+    fn valid_ref() -> impl Strategy<Value = MemoryRef> {
+        let scope = prop_oneof![
+            1 => Just(Scope::Root),
+            3 => scope_path().prop_map(|p| path(&p)),
+        ];
+        (scope, valid_name()).prop_map(|(scope, n)| {
+            MemoryRef::new(scope, MemoryName::new(n).expect("valid by construction"))
+        })
+    }
+
+    /// Refs whose on-disk path is unambiguous: global, or a one-segment
+    /// project scope.
+    fn legacy_safe_ref() -> impl Strategy<Value = MemoryRef> {
+        let scope = prop_oneof![
+            1 => Just(Scope::Root),
+            3 => valid_component().prop_map(|p| path(&p)),
+        ];
+        (scope, valid_name()).prop_map(|(scope, n)| {
+            MemoryRef::new(scope, MemoryName::new(n).expect("valid by construction"))
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// Red if the parser splits at a `;name=` other than the separator
+        /// `qualified_path` writes, or slices the name at the wrong offset.
+        #[test]
+        fn qualified_path_round_trips(r in valid_ref()) {
+            let parsed = parse_qualified_name(&r.qualified_path()).expect("own key parses");
+            prop_assert_eq!(parsed, r);
+        }
+
+        /// Keys written before the `v1:` prefix still resolve to the same ref.
+        #[test]
+        fn unversioned_key_parses_same(r in valid_ref()) {
+            let v1 = r.qualified_path();
+            let unversioned = format!("scope={};name={}", r.scope, r.name);
+            prop_assert_eq!(v1.strip_prefix("v1:"), Some(unversioned.as_str()));
+            let parsed = parse_qualified_name(&unversioned).expect("unversioned key parses");
+            prop_assert_eq!(&parsed, &parse_qualified_name(&v1).expect("v1 key parses"));
+            prop_assert_eq!(parsed, r);
+        }
+
+        /// Red if the legacy branch splits `projects/<scope>/<name>` at the
+        /// last slash: a multi-component name would lose all but its last
+        /// component to the scope.
+        #[test]
+        fn legacy_file_path_round_trips(r in legacy_safe_ref()) {
+            let parsed = parse_qualified_name(&r.file_path()).expect("own file path parses");
+            prop_assert_eq!(parsed, r);
+        }
+    }
+
+    /// Pins the documented ambiguity of the legacy form, not a desired
+    /// outcome: a hierarchical scope's file path splits at the first slash,
+    /// so the ref does not survive. If this changes, the doc on
+    /// `parse_qualified_name` must change with it.
+    #[test]
+    fn legacy_file_path_splits_hierarchical_scope_at_first_slash() {
+        let r = MemoryRef::new(path("org/team"), MemoryName::new("mem").unwrap());
+        assert_eq!(r.file_path(), "projects/org/team/mem");
+        let parsed = parse_qualified_name(&r.file_path()).unwrap();
+        assert_eq!(parsed.scope, path("org"));
+        assert_eq!(parsed.name.as_str(), "team/mem");
+        assert_ne!(parsed, r);
+    }
 }
 
 #[test]
@@ -571,6 +645,27 @@ fn parse_qualified_name_rejects_empty_scope() {
 #[test]
 fn parse_qualified_name_rejects_empty_name() {
     assert!(parse_qualified_name("v1:scope=foo;name=").is_err());
+}
+
+/// The key-form empty check must fire for either half on its own. Without
+/// it, an empty half still fails in `ScopePath`/`MemoryName` validation, so
+/// only the message tells the two apart: red if `||` becomes `&&`.
+#[test]
+fn parse_qualified_name_empty_half_is_malformed_key() {
+    for input in [
+        "v1:scope=;name=x",
+        "v1:scope=x;name=",
+        "scope=;name=x",
+        "scope=x;name=",
+    ] {
+        match parse_qualified_name(input) {
+            Err(MemoryError::InvalidInput { reason }) => assert_eq!(
+                reason,
+                format!("malformed qualified name '{input}': scope or name is empty")
+            ),
+            other => panic!("{input:?}: expected InvalidInput, got {other:?}"),
+        }
+    }
 }
 
 #[test]
