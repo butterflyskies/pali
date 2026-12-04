@@ -504,4 +504,116 @@ mod tests {
     fn subtree_filter_does_not_match_unrelated_path() {
         assert!(!ScopeFilter::Subtree(sp("eng")).matches(&Scope::Path(sp("marketing"))));
     }
+
+    mod properties {
+        use super::super::{cosine_similarity, similarity_to_distance};
+        use proptest::prelude::*;
+
+        /// Components span |x| in 1e-6..1e6 with either sign. Inputs reaching
+        /// this function are L2-normalised, so this range is far wider than
+        /// use; it stays clear of f32 overflow (squares summed past f32::MAX
+        /// give inf/inf = NaN) and underflow (squares rounding to 0 send a
+        /// non-zero vector down the zero-magnitude branch).
+        fn component() -> impl Strategy<Value = f32> {
+            (any::<bool>(), -6.0f32..6.0).prop_map(|(neg, exp)| {
+                let magnitude = 10f32.powf(exp);
+                if neg {
+                    -magnitude
+                } else {
+                    magnitude
+                }
+            })
+        }
+
+        fn vector() -> impl Strategy<Value = Vec<f32>> {
+            proptest::collection::vec(component(), 1..=64)
+        }
+
+        fn vector_pair() -> impl Strategy<Value = (Vec<f32>, Vec<f32>)> {
+            (1usize..=64).prop_flat_map(|len| {
+                (
+                    proptest::collection::vec(component(), len),
+                    proptest::collection::vec(component(), len),
+                )
+            })
+        }
+
+        /// Self and negated similarity compute the dot product and the
+        /// squared norm with the same operations in the same order, so only
+        /// the sqrt and the final division round: a few ulp.
+        const SELF_TOL: f32 = 1e-5;
+        /// Scaling rounds every product differently; the summed error is
+        /// bounded by about len * eps relative to |a||b| (len <= 64).
+        const SCALE_TOL: f32 = 1e-4;
+
+        proptest! {
+            /// Fails if the dot product multiplies a component by itself
+            /// (`x * x`): sim(a, -a) would be +1.
+            #[test]
+            fn self_similarity_is_one_and_negation_is_minus_one(a in vector()) {
+                let neg: Vec<f32> = a.iter().map(|x| -x).collect();
+                let same = cosine_similarity(&a, &a);
+                let opposite = cosine_similarity(&a, &neg);
+                prop_assert!((same - 1.0).abs() <= SELF_TOL, "sim(a, a) = {same}");
+                prop_assert!((opposite + 1.0).abs() <= SELF_TOL, "sim(a, -a) = {opposite}");
+            }
+
+            /// Fails if the arguments are treated asymmetrically, e.g. one
+            /// norm computed from the wrong vector.
+            #[test]
+            fn similarity_is_symmetric((a, b) in vector_pair()) {
+                prop_assert_eq!(cosine_similarity(&a, &b), cosine_similarity(&b, &a));
+            }
+
+            /// Fails if `norm_b` is computed from `a`: scaling `a` by k then
+            /// changes the result by a factor of k.
+            #[test]
+            fn similarity_is_invariant_under_positive_scaling(
+                (a, b) in vector_pair(),
+                k_exp in -3.0f32..3.0,
+            ) {
+                let k = 10f32.powf(k_exp);
+                let scaled: Vec<f32> = a.iter().map(|x| k * x).collect();
+                let base = cosine_similarity(&a, &b);
+                let after = cosine_similarity(&scaled, &b);
+                prop_assert!(
+                    (after - base).abs() <= SCALE_TOL,
+                    "k = {k}: sim(a, b) = {base}, sim(k*a, b) = {after}"
+                );
+            }
+
+            /// Fails without the clamp: rounding puts sim(a, a) or sim(a, -a)
+            /// just outside [-1, 1] for many inputs.
+            #[test]
+            fn similarity_lies_in_closed_unit_interval((a, b) in vector_pair()) {
+                let neg: Vec<f32> = a.iter().map(|x| -x).collect();
+                for (x, y) in [(&a, &b), (&a, &a), (&a, &neg)] {
+                    let sim = cosine_similarity(x, y);
+                    prop_assert!((-1.0..=1.0).contains(&sim), "sim = {sim}");
+                }
+            }
+
+            /// Fails if the zero check needs both sides zero (`&&`): one zero
+            /// side then gives 0/0 = NaN.
+            #[test]
+            fn zero_vector_on_either_side_gives_zero(b in vector()) {
+                let zero = vec![0.0f32; b.len()];
+                prop_assert_eq!(cosine_similarity(&zero, &b), 0.0);
+                prop_assert_eq!(cosine_similarity(&b, &zero), 0.0);
+                prop_assert_eq!(cosine_similarity(&zero, &zero), 0.0);
+            }
+
+            /// Fails if the distance is `1 + sim`: a vector's distance to
+            /// itself would be 2, and the identity with sim would break.
+            #[test]
+            fn distance_is_one_minus_similarity((a, b) in vector_pair()) {
+                let sim = cosine_similarity(&a, &b);
+                let dist = similarity_to_distance(sim);
+                prop_assert_eq!(dist, 1.0 - sim);
+                prop_assert!((0.0..=2.0).contains(&dist), "distance = {dist}");
+                let self_dist = similarity_to_distance(cosine_similarity(&a, &a));
+                prop_assert!(self_dist.abs() <= SELF_TOL, "distance(a, a) = {self_dist}");
+            }
+        }
+    }
 }
