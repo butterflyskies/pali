@@ -106,6 +106,10 @@ jobs:
   # Catch cross-platform compilation failures before they reach the release pipeline.
   # Mirrors the release.yml publish-binaries matrix (minus Windows — see #42).
   # Only runs on main-targeted PRs and pushes — stacked PRs skip this.
+  # The Linux leg builds inside rust:trixie, like the Dockerfile builder stage,
+  # so the pali-linux-x86_64 artifact links against the same glibc as the
+  # debian:trixie-slim image Dockerfile.ci runs it in, whatever glibc the
+  # ubuntu-latest runner ships. An empty container runs on the runner itself.
   cross-compile:
     if: github.event_name != 'pull_request' || github.base_ref == 'main'
     strategy:
@@ -114,16 +118,20 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            container: rust:trixie
           - target: universal-apple-darwin
             os: macos-latest
+            container: ""
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Install system dependencies
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        # Runs as root inside the rust:trixie container, which has no sudo.
+        run: apt-get update && apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
         with:
           toolchain: stable
