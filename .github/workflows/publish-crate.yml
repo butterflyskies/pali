@@ -42,7 +42,7 @@ jobs:
           ref: ${{ inputs.source_ref }}
           path: release-source
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-03-27)
         with:
           toolchain: stable
       - name: Check exact crates.io version
