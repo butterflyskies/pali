@@ -63,7 +63,7 @@ dirs = "6"
 futures-core = { version = "0.3", default-features = false }
 http = "1"
 arc-swap = "1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Candle direct — pure-Rust BERT inference for embeddings.
 candle-core = "0.10"
