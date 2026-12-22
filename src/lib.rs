@@ -6,6 +6,9 @@
 
 #![warn(missing_docs)]
 
+// Not called directly: the dependency exists only to enable openssl's `vendored` feature.
+use openssl as _;
+
 /// Token resolution, OAuth device flow, and credential storage backends.
 pub mod auth;
 /// Configuration file parsing for per-scope remote mapping.
