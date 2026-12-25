@@ -24,7 +24,7 @@ otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 rmcp = { version = "3.11", features = ["client", "server", "macros", "reqwest", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
-git2 = { version = "0.21", features = ["https", "vendored-openssl"] }
+git2 = { version = "0.22", features = ["https", "vendored-openssl"] }
 usearch = "2"
 # BM25 keyword search for hybrid retrieval (pure Rust, Lucene-inspired).
 tantivy = "0.26"
@@ -105,7 +105,7 @@ openssl = { version = "0.10", features = ["vendored"] }
 libz-sys = { version = "1", features = ["static"] }
 
 [dev-dependencies]
-git2 = "0.21"
+git2 = "0.22"
 portpicker = "0.1"
 # Property-based testing for contract invariants (ADR-0042 property ledger).
 proptest = "1"
