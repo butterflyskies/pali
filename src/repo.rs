@@ -172,7 +172,7 @@ impl MemoryRepo {
             Repository::open(path)?
         } else {
             let mut opts = git2::RepositoryInitOptions::new();
-            opts.initial_head("main");
+            opts.initial_head("main")?;
             let repo = Repository::init_opts(path, &opts)?;
             // Write a .gitignore so the vector index is never committed.
             let gitignore = path.join(".gitignore");
