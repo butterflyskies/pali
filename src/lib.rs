@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+pub mod access;
 /// Token resolution, OAuth device flow, and credential storage backends.
 pub mod auth;
 /// Configuration file parsing for per-scope remote mapping.

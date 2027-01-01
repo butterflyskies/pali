@@ -1243,23 +1243,91 @@ fn routes_in_main_are_the_ones_swept() {
              this sweep to read it"
         );
     }
-    // The MCP service is the one nested service, at the configured path.
-    let nested: Vec<String> = method_call_args(&main, "nest_service")
-        .into_iter()
-        .map(|inside| {
-            inside
-                .split(')')
-                .next()
-                .unwrap_or_default()
-                .split_whitespace()
-                .collect::<String>()
-        })
+    // src/main.rs hands the public routes and the MCP service to
+    // pali::access::app_router, once, and nests nothing itself.
+    assert!(
+        method_call_args(&main, "nest_service").is_empty(),
+        "src/main.rs now nests a service itself: extend this sweep to read it"
+    );
+    let handed: Vec<String> = main
+        .match_indices("pali::access::app_router(")
+        .map(|(at, call)| first_args(&main[at + call.len()..]))
         .collect();
     assert_eq!(
-        nested,
-        ["&mcp_path,service"],
-        "the MCP service is no longer the one service nested, where this sweep expects it"
+        handed,
+        ["public,&mcp_path,service,auth_plane.as_deref()"],
+        "src/main.rs no longer hands its router to app_router once, where this sweep expects it"
     );
+
+    // Inside app_router: the MCP service is the one nested service, at the
+    // configured path, on both arms (auth plane off and on). With the plane
+    // on, janiform's own routes are nested at the plane's auth base, and its
+    // protected resource metadata, public on purpose, and the guarded subtree
+    // are merged in; nothing else adds a route. janiform's routes are defined
+    // in janiform, not here, so this names where they are mounted, not each
+    // path.
+    let access = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/access/mod.rs"))
+        .expect("read src/access/mod.rs");
+    let body = fn_body(&access, "pub fn app_router");
+    let args_of = |method: &str| -> Vec<String> {
+        method_call_args(body, method)
+            .into_iter()
+            .map(first_args)
+            .collect()
+    };
+    assert_eq!(
+        args_of("nest_service"),
+        ["mcp_path,mcp", "mcp_path,mcp"],
+        "the MCP service is no longer the one service nested in app_router, where this sweep \
+         expects it"
+    );
+    assert_eq!(
+        args_of("nest"),
+        ["&plane.auth_base,plane.auth_routes.clone()"],
+        "app_router no longer nests only janiform's routes at the auth base"
+    );
+    assert_eq!(
+        args_of("merge"),
+        ["plane.metadata.clone()", "subtree"],
+        "app_router no longer merges only the resource metadata and the guarded subtree"
+    );
+    for method in ["route", "route_service", "fallback", "fallback_service"] {
+        assert!(
+            method_call_args(body, method).is_empty(),
+            "app_router now calls .{method}(: name what it serves in HTTP_ROUTES and extend \
+             this sweep to read it"
+        );
+    }
+}
+
+// The arguments of a call, from just inside its opening parenthesis to the
+// matching close, with whitespace removed.
+fn first_args(inside: &str) -> String {
+    let mut depth = 0usize;
+    let mut out = String::new();
+    for ch in inside.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => break,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+// The text of a function's body, from its signature to the first line that is
+// a lone closing brace at column 0.
+fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+    let start = src
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature} not found"));
+    let rest = &src[start..];
+    let end = rest.find("\n}\n").map_or(rest.len(), |at| at + 2);
+    &rest[..end]
 }
 
 // Red if a tool is added or removed without this sweep naming it.

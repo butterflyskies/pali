@@ -67,6 +67,49 @@ file, then the system keyring. Tokens are never accepted as CLI arguments.
 This authentication config is for outbound Git synchronization. Federated
 memory reads do not use it and never borrow a server credential.
 
+## Auth plane
+
+Off by default. `PALI_AUTH_PLANE` takes `none` or `janiform`; unset or empty
+means `none`, and any other value stops startup. With `none`, Pali
+authenticates no one, as before, and every setting below must be unset:
+setting any of them to a non-empty value stops startup. A setting whose value
+is the empty string counts as unset, in both modes, except
+`PALI_AUTH_SESSION_TTL_SECS`: it must be a number when set, and an empty
+value stops startup in both modes. A value that is not valid
+UTF-8 stops startup in both modes. With `PALI_AUTH_PLANE=janiform`, all of the
+required settings must be non-empty and valid and the provider reachable at
+startup, or Pali does not start. See [security](security.md#the-janiform-auth-plane) for
+what the plane does and does not promise.
+
+| Variable | Flag | Required | Meaning |
+|---|---|---|---|
+| `PALI_AUTH_PLANE` | `--auth-plane` | | `none` (default; also when unset or empty) or `janiform` |
+| `PALI_OIDC_ISSUER` | `--oidc-issuer` | yes | OpenID Connect issuer URL |
+| `PALI_OIDC_CLIENT_ID` | `--oidc-client-id` | yes | the login client's id |
+| `PALI_OIDC_CLIENT_SECRET` | (env only) | no | the login client's secret, for a confidential client |
+| `PALI_OIDC_REDIRECT_URL` | `--oidc-redirect-url` | yes | an `https` URL, or an `http` one on a loopback host, that ends in `/<path>/callback`; login routes mount at `/<path>`. Write the path as a browser requests it: no `.` or `..` segment, no empty segment (`//`), none that begins with `:` or `*`, and no fragment |
+| `PALI_ACCESS_TOKEN_PROFILE` | `--access-token-profile` | yes | `rfc9068`; `introspection` is not supported |
+| `PALI_ACCESS_TOKEN_AUDIENCE` | `--access-token-audience` | yes | the audience bearer tokens must name, compared exactly: an `https` URL, or an `http` one on a loopback host, with no query or fragment; not the client id |
+| `PALI_AUTH_SESSION_TTL_SECS` | `--auth-session-ttl-secs` | no | login session lifetime, default 28800 |
+
+Browsers sign in at `/<path>/login` and receive a `__Host-` session cookie,
+which requires HTTPS. A completed login or logout then sends the browser to
+`/`, which Pali does not serve: the 404 there does not mean it failed.
+Machine clients send `Authorization: Bearer <access token>` with each
+request; the token must be an RFC 9068 JWT access token (`typ: at+jwt`)
+issued for `PALI_ACCESS_TOKEN_AUDIENCE`.
+
+A `POST` or `DELETE` on the MCP path that comes with the session cookie must
+also have Pali's own `Origin`, the origin of `PALI_OIDC_REDIRECT_URL`, so that
+URL must have the scheme, host and port people reach Pali at. A bearer request
+needs no `Origin`.
+
+Pali tells clients which provider to use in its protected resource metadata
+(RFC 9728), at `/.well-known/oauth-protected-resource` followed by the path of
+`PALI_ACCESS_TOKEN_AUDIENCE`: for `https://pali.example/mcp` it is
+`https://pali.example/.well-known/oauth-protected-resource/mcp`. It needs no
+credential. A gateway in front of Pali has to pass that path on.
+
 ## Federated sibling stores
 
 Name this Pali instance and its trusted sibling MCP endpoints in the same TOML
@@ -91,7 +134,8 @@ loopback HTTP for tests) and cannot contain credentials, query parameters, or
 fragments. A straddled request forwards the caller's inbound bearer token
 opaquely to each configured sibling. Without that caller delegation, Pali
 returns the local result, marks each sibling `identity_unavailable`, and makes
-no sibling requests.
+no sibling requests. With `PALI_AUTH_PLANE=janiform`, Pali never forwards a
+caller's token and refuses `straddle: true` with an error.
 
 ## Embedding model
 

@@ -359,7 +359,9 @@ async fn build_world(corpus: &[Memory]) -> World {
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    let router = axum::Router::new().nest_service("/mcp", service);
+    // Through the router assembly `main` uses, with the auth plane
+    // unconfigured: the record is the unconfigured mode's behaviour.
+    let router = pali::access::app_router(axum::Router::new(), "/mcp", service, None);
     World { tmp, state, router }
 }
 

@@ -25,10 +25,16 @@ impl Write for TestWriter {
 /// Run `f` with an INFO-level subscriber installed on the current thread and
 /// return everything it logged as a string.
 pub(crate) fn capture_info_logs(f: impl FnOnce()) -> String {
+    capture_logs("info", f)
+}
+
+/// Run `f` with a subscriber filtered by `filter` installed on the current
+/// thread and return everything it logged as a string.
+pub(crate) fn capture_logs(filter: &str, f: impl FnOnce()) -> String {
     let output = Arc::new(Mutex::new(Vec::new()));
     let writer_output = Arc::clone(&output);
     let subscriber = Registry::default()
-        .with(tracing_subscriber::EnvFilter::new("info"))
+        .with(tracing_subscriber::EnvFilter::new(filter))
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)

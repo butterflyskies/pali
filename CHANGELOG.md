@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Added
+
+- **Janiform auth plane, off by default** (ADR-0047). With
+  `PALI_AUTH_PLANE=janiform`, every request under the MCP path needs a
+  janiform login session or an RFC 9068 bearer access token (ID tokens are
+  refused, and an invalid bearer never falls back to the cookie); each MCP
+  session is bound to the caller that opened it; and each memory write
+  (`remember`, `note`, `edit`, `move`, `forget`) is checked and audited, and
+  refused when the audit sink does not acknowledge it. A `POST` or `DELETE`
+  by session cookie needs Pali's own `Origin`, the origin of
+  `PALI_OIDC_REDIRECT_URL`; a bearer request does not. Pali serves its
+  protected resource metadata (RFC 9728) without a credential, so a client
+  can find the provider. A configured plane with bad settings or an
+  unreachable provider stops startup. Unset, Pali behaves as before. Memory
+  content is not yet isolated between callers, and `sync` is not covered.
+  **Rollback hazard:** an older release run with these variables still set
+  ignores them and serves `/mcp` to anyone; after a deploy or a rollback,
+  check that `/mcp` with no credential answers 401 (see
+  [security](docs/security.md#the-janiform-auth-plane)). The default audit
+  sink refuses records when its `pali::audit` `INFO` event is filtered out
+  (for example `RUST_LOG=warn`), which refuses every write.
+
 ### Fixed
 
 - **Release reruns reuse the existing draft** instead of creating a second

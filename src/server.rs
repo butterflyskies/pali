@@ -42,6 +42,7 @@ fn extract_session_id(parts: &http::request::Parts) -> String {
 }
 
 use crate::{
+    access::{AuthPlane, WriteGate},
     config::Config,
     embedding::EmbeddingBackend,
     error::MemoryError,
@@ -78,6 +79,9 @@ struct OwnedBatchVerdict {
 #[derive(Clone)]
 pub struct MemoryServer {
     state: Arc<AppState>,
+    /// With the auth plane configured, checks and audits each memory write
+    /// before it runs. `None` without the plane: writes run as before.
+    write_gate: Option<WriteGate>,
     federation: Federation,
     // Read by the #[tool_router] macro-generated ServerHandler impl;
     // rustc's dead-code analysis can't see through proc-macro output.
@@ -1361,8 +1365,17 @@ impl MemoryServer {
         Self {
             state,
             federation: Federation::default(),
+            write_gate: None,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Check and audit this server's memory writes through the auth plane:
+    /// a write runs only on an Allow whose audit record the sink
+    /// acknowledged.
+    pub fn with_auth_plane(mut self, plane: &AuthPlane) -> Self {
+        self.write_gate = Some(plane.write_gate());
+        self
     }
 
     /// Create a server with validated sibling-store topology.
@@ -1370,6 +1383,7 @@ impl MemoryServer {
         Ok(Self {
             state,
             federation: Federation::from_config(config)?,
+            write_gate: None,
             tool_router: Self::tool_router(),
         })
     }
@@ -2172,6 +2186,16 @@ impl MemoryServer {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<String, ErrorData> {
         let name = MemoryName::new(args.name).map_err(ErrorData::from)?;
+        // Under the auth plane a caller's bearer is a valid access token for
+        // this server, which is never passed on: janiform removes it from the
+        // request, so a straddled read would reach siblings with no
+        // credential. It is refused until straddled reads are removed (#381).
+        if args.straddle && self.write_gate.is_some() {
+            return Err(ErrorData::invalid_request(
+                "straddled reads are not available under the auth plane (#381)",
+                None,
+            ));
+        }
         let session_id = extract_session_id(&parts);
         let bearer = args.straddle.then(|| extract_bearer(&parts)).flatten();
         let span = tracing::info_span!(
@@ -2642,6 +2666,17 @@ impl ServerHandler for MemoryServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let start = Instant::now();
         let tool_name = request.name.to_string();
+        if let Some(gate) = &self.write_gate {
+            if WriteGate::guards(&tool_name) {
+                if let Err(refused) = gate
+                    .admit(&tool_name, context.extensions.get::<http::request::Parts>())
+                    .await
+                {
+                    return finish_tool_call(&tool_name, start, Err(refused))
+                        .map(CallToolResponse::from);
+                }
+            }
+        }
         let context = ToolCallContext::new(self, request, context);
         match self.tool_router.call(context).await {
             Ok(CallToolResponse::Complete(result)) => {

@@ -64,6 +64,14 @@ futures-core = { version = "0.3", default-features = false }
 http = "1"
 arc-swap = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
+# The janiform auth plane (ADR-0047): OIDC login sessions, the subtree guard,
+# bearer access tokens, Cedar checks and required audit. Its default feature
+# is an embedded SQLite store, which pali does not use and which would tie
+# rusqlite above to the libsqlite3-sys that sqlx takes.
+janiform = { version = "0.2.0", default-features = false }
+# Composes janiform's principal layer and guard with pali's own layers into the
+# one layer the /mcp subtree gets. Already in the tree via axum.
+tower = { version = "0.5", default-features = false }
 
 # Candle direct — pure-Rust BERT inference for embeddings.
 candle-core = "0.10"
@@ -105,6 +113,11 @@ openssl = { version = "0.10", features = ["vendored"] }
 libz-sys = { version = "1", features = ["static"] }
 
 [dev-dependencies]
+# Signs test access tokens (EdDSA); already in the tree through janiform.
+ed25519-dalek = "3"
+# Signs RS256 access tokens for the in-process OIDC stub `pali serve` is
+# tested against; already in the tree through janiform.
+rsa = { version = "0.9", features = ["getrandom"] }
 git2 = "0.22"
 portpicker = "0.1"
 # Property-based testing for contract invariants (ADR-0042 property ledger).

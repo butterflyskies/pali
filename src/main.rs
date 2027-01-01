@@ -42,7 +42,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the MCP server (default)
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Manage authentication
     Auth(AuthCommand),
     /// Pre-warm the embedding model cache (useful as a k8s init container)
@@ -180,6 +180,9 @@ struct ServeArgs {
     #[command(flatten)]
     embed: EmbedArgs,
 
+    #[command(flatten)]
+    auth: AuthPlaneArgs,
+
     /// Enable OTLP span export. Startup fails fast if the collector is not
     /// reachable (TCP probe, 5s total); outages after startup are handled
     /// by the batch exporter as usual. Use --otlp-optional for graceful
@@ -193,6 +196,69 @@ struct ServeArgs {
     #[cfg(feature = "otlp")]
     #[arg(long, default_value_t = false, env = "PALI_OTLP_OPTIONAL")]
     otlp_optional: bool,
+}
+
+/// The janiform auth plane (ADR-0047). Off by default; with it off, every
+/// setting below must be unset. The login client secret is read only from
+/// the `PALI_OIDC_CLIENT_SECRET` environment variable (ADR-0004).
+#[derive(Args)]
+struct AuthPlaneArgs {
+    /// `none` (default): no authentication. `janiform`: every `/mcp`
+    /// request needs a login session or a bearer access token, MCP sessions
+    /// are bound to their caller, and memory writes are audited.
+    #[arg(long, default_value = "none", env = "PALI_AUTH_PLANE")]
+    auth_plane: String,
+
+    /// OpenID Connect issuer URL.
+    #[arg(long, env = "PALI_OIDC_ISSUER")]
+    oidc_issuer: Option<String>,
+
+    /// The login client's id at the provider.
+    #[arg(long, env = "PALI_OIDC_CLIENT_ID")]
+    oidc_client_id: Option<String>,
+
+    /// The login redirect URL, ending in `/<path>/callback`; the login
+    /// routes are mounted at `/<path>`.
+    #[arg(long, env = "PALI_OIDC_REDIRECT_URL")]
+    oidc_redirect_url: Option<String>,
+
+    /// Bearer access token validation profile. Supported: `rfc9068`.
+    #[arg(long, env = "PALI_ACCESS_TOKEN_PROFILE")]
+    access_token_profile: Option<String>,
+
+    /// The audience a bearer access token must name: this server's
+    /// identifier at the provider, never the login client id. An `https`
+    /// URL, or an `http` one on a loopback host, with no query or fragment.
+    #[arg(long, env = "PALI_ACCESS_TOKEN_AUDIENCE")]
+    access_token_audience: Option<String>,
+
+    /// Login session lifetime in seconds (default 8 hours).
+    #[arg(long, env = "PALI_AUTH_SESSION_TTL_SECS")]
+    auth_session_ttl_secs: Option<u64>,
+}
+
+impl AuthPlaneArgs {
+    /// Resolves the switch and the settings. A configured plane with bad
+    /// settings is an error, never the unconfigured mode.
+    fn resolve(&self) -> anyhow::Result<Option<pali::access::AuthPlaneSettings>> {
+        let mode: pali::access::AuthPlaneMode = self.auth_plane.parse()?;
+        let mut raw = pali::access::RawAuthPlaneSettings::default();
+        raw.oidc_issuer = self.oidc_issuer.clone();
+        raw.oidc_client_id = self.oidc_client_id.clone();
+        raw.oidc_client_secret = match std::env::var("PALI_OIDC_CLIENT_SECRET") {
+            Ok(secret) => Some(secret),
+            Err(std::env::VarError::NotPresent) => None,
+            // Never treated as unset, and never printed.
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("PALI_OIDC_CLIENT_SECRET is set but is not valid UTF-8")
+            }
+        };
+        raw.oidc_redirect_url = self.oidc_redirect_url.clone();
+        raw.access_token_profile = self.access_token_profile.clone();
+        raw.access_token_audience = self.access_token_audience.clone();
+        raw.session_ttl_secs = self.auth_session_ttl_secs;
+        Ok(pali::access::AuthPlaneSettings::resolve(mode, raw)?)
+    }
 }
 
 #[derive(Args)]
@@ -640,7 +706,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(Command::Serve(args)) => {
                     #[cfg(feature = "otlp")]
                     let _otlp_provider = init_tracing_for_serve(&args);
-                    let result = run_serve(args).await;
+                    let result = run_serve(*args).await;
                     #[cfg(feature = "otlp")]
                     if let Some(provider) = _otlp_provider {
                         let _ = provider.shutdown();
@@ -653,7 +719,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Serve(args)) => {
             #[cfg(feature = "otlp")]
             let _otlp_provider = init_tracing_for_serve(&args);
-            let result = run_serve(args).await;
+            let result = run_serve(*args).await;
             #[cfg(feature = "otlp")]
             if let Some(provider) = _otlp_provider {
                 let _ = provider.shutdown();
@@ -830,6 +896,35 @@ fn legacy_suffix_replacement(suffix: &[u8]) -> Option<Option<String>> {
 
 /// Start and run the MCP HTTP server with the provided arguments.
 async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
+    // The auth plane is settled before anything else starts: a configured
+    // plane whose settings are bad or whose provider cannot be reached stops
+    // startup here, and never runs in the unconfigured mode.
+    let auth_plane = match args
+        .auth
+        .resolve()
+        .context("invalid auth plane configuration")?
+    {
+        None => {
+            info!("auth plane: none (MCP requests are not authenticated)");
+            None
+        }
+        Some(settings) => {
+            let plane = pali::access::AuthPlane::connect(
+                &settings,
+                pali::access::required_audit(Arc::new(pali::access::TracingAuditSink)),
+                args.max_sessions,
+            )
+            .await
+            .context("auth plane failed to start")?;
+            info!(
+                issuer = plane.issuer(),
+                auth_base = settings.auth_base(),
+                "auth plane: janiform"
+            );
+            Some(Arc::new(plane))
+        }
+    };
+
     // Validate branch name early to prevent ref injection.
     validate_branch_name(&args.branch).context("invalid --branch value")?;
 
@@ -1050,10 +1145,18 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     let ct_child = ct.child_token();
 
     let service = StreamableHttpService::new(
-        move || {
-            MemoryServer::with_config(Arc::clone(&state), &memory_config).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-            })
+        {
+            let auth_plane = auth_plane.clone();
+            move || {
+                let server = MemoryServer::with_config(Arc::clone(&state), &memory_config)
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+                    })?;
+                Ok(match &auth_plane {
+                    Some(plane) => server.with_auth_plane(plane),
+                    None => server,
+                })
+            }
         },
         {
             let mut builder = BoundedSessionManagerBuilder::new(args.max_sessions);
@@ -1088,13 +1191,13 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     );
 
     let mcp_path = args.mcp_path.clone();
-    let router = axum::Router::new()
+    let public = axum::Router::new()
         // Static liveness check. Always returns 200 OK once the process is running.
         .route("/healthz", axum::routing::get(healthz_handler))
         .route("/readyz", axum::routing::get(readyz_handler))
         .route("/version", axum::routing::get(version_handler))
-        .with_state(Arc::clone(&state_for_shutdown))
-        .nest_service(&mcp_path, service);
+        .with_state(Arc::clone(&state_for_shutdown));
+    let router = pali::access::app_router(public, &mcp_path, service, auth_plane.as_deref());
 
     let listener = tokio::net::TcpListener::bind(&args.bind)
         .await
@@ -1267,7 +1370,11 @@ mod tests {
         environment_variables.dedup();
 
         let mut expected = vec![
+            "PALI_ACCESS_TOKEN_AUDIENCE",
+            "PALI_ACCESS_TOKEN_PROFILE",
             "PALI_ALLOWED_HOST",
+            "PALI_AUTH_PLANE",
+            "PALI_AUTH_SESSION_TTL_SECS",
             "PALI_BIND",
             "PALI_BRANCH",
             "PALI_CONFIG",
@@ -1277,6 +1384,9 @@ mod tests {
             "PALI_IDLE_TIMEOUT_SECS",
             "PALI_MAX_SESSIONS",
             "PALI_MAX_SESSION_LIFETIME_SECS",
+            "PALI_OIDC_CLIENT_ID",
+            "PALI_OIDC_ISSUER",
+            "PALI_OIDC_REDIRECT_URL",
             "PALI_PATH",
             "PALI_RECALL_LOG",
             "PALI_RECALL_LOG_BUSY_TIMEOUT",

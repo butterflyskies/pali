@@ -44,6 +44,14 @@ ignore = [
     { id = "RUSTSEC-2026-0391", reason = "zstd via tantivy-sstable: stream with_context reuse is unreachable; only the bulk API is used" },
     { id = "RUSTSEC-2026-0398", reason = "zstd-safe via tantivy-sstable: Seekable is not compiled; the seekable feature is off" },
     { id = "RUSTSEC-2026-0403", reason = "zstd-safe via tantivy-sstable: legacy-frame decompress_stream is unreachable; only one-shot bulk decompression is used" },
+    # Marvin attack (timing side channel) in `rsa`, pulled in by openidconnect
+    # through janiform (ADR-0047). It recovers a
+    # private key from the timing of decryption or signing with it. Pali and
+    # janiform hold no RSA private key; they only verify provider signatures
+    # with public keys, which the advisory does not affect. Same exception as
+    # janiform's deny.toml. No fixed `rsa` release exists; drop this once one
+    # does, and review again by 2027-04-17.
+    { id = "RUSTSEC-2023-0071", reason = "rsa via openidconnect: only public-key signature verification; no private-key operations" },
 ]
 
 # --- Licenses -------------------------------------------------------------
